@@ -1,14 +1,17 @@
+import { RecorderAudioProcessor } from './RecorderAudioProcessor';
+
 export interface AudioEngineOptions {
     highPassCutoff?: number;      // 高通濾波器截止頻率 (Hz)
     lowPassCutoff?: number;       // 低通濾波器截止頻率 (Hz) - 新增
     noiseGateThreshold?: number;  // 噪音門限
-    instrumentMode?: 'flute' | 'vocal' | 'general';  // 樂器模式
+    instrumentMode?: 'flute' | 'vocal' | 'recorder' | 'general';  // 樂器模式
 }
 
 export class AudioEngine {
     public context: AudioContext | null = null;
     private workletNode: AudioWorkletNode | null = null;
     private stream: MediaStream | null = null;
+    private recorderProcessor: RecorderAudioProcessor | null = null; // Recorder 專用處理器
     private onAudioDataCallback: ((data: Float32Array, pitch?: number, rms?: number) => void) | null = null;
 
     // 噪音抑制相關
@@ -25,46 +28,53 @@ export class AudioEngine {
         options: AudioEngineOptions = {}
     ) {
         this.onAudioDataCallback = onAudioData;
-        this.context = new AudioContext();
 
         // 根據樂器模式設定濾波器參數
         const instrumentMode = options.instrumentMode || 'flute';
         let highPassFreq = options.highPassCutoff || 150;
         let lowPassFreq = options.lowPassCutoff || 3000;
-        let threshold = options.noiseGateThreshold || 0.02;
+        let threshold = options.noiseGateThreshold !== undefined ? options.noiseGateThreshold : 0.02;
 
-        // 長笛專用設定：B3 (246Hz) 到 D7 (2349Hz)
+        // 長笛專用設定
         if (instrumentMode === 'flute') {
-            highPassFreq = 200;   // 過濾 200Hz 以下（排除人聲低頻、環境噪音）
-            lowPassFreq = 2500;   // 過濾 2500Hz 以上（排除高頻噪音）
-            threshold = 0.025;    // 稍高的門限
+            if (options.highPassCutoff === undefined) highPassFreq = 200;
+            if (options.lowPassCutoff === undefined) lowPassFreq = 2500;
+            if (options.noiseGateThreshold === undefined) threshold = 0.025;
         }
 
         this.noiseGateThreshold = threshold;
 
         try {
-            await this.context.audioWorklet.addModule('/audio-processor.js');
-
+            // 初始化 Context (如果還沒初始化，或需要特定的 Context)
+            // 為了配合 RecorderAudioProcessor，我們可能需要先取得使用者權限
             this.stream = await navigator.mediaDevices.getUserMedia({
                 audio: {
-                    echoCancellation: true,      // 開啟回音消除
-                    noiseSuppression: true,      // 開啟噪音抑制
-                    autoGainControl: false       // 關閉自動增益（保持音量穩定）
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: false
                 }
             });
-            const source = this.context.createMediaStreamSource(this.stream);
 
-            // 創建高通濾波器（過濾低頻噪音和人聲低頻）
-            this.highPassFilter = this.context.createBiquadFilter();
-            this.highPassFilter.type = 'highpass';
-            this.highPassFilter.frequency.value = highPassFreq;
-            this.highPassFilter.Q.value = 1.0;
+            // 針對直笛模式 (recorder) 使用專用處理器
+            let processingSource: MediaStream | null = null;
 
-            // 創建低通濾波器（過濾高頻噪音）
-            this.lowPassFilter = this.context.createBiquadFilter();
-            this.lowPassFilter.type = 'lowpass';
-            this.lowPassFilter.frequency.value = lowPassFreq;
-            this.lowPassFilter.Q.value = 1.0;
+            if (instrumentMode === 'recorder') {
+                console.log('🔄 啟動直笛專用濾波器 (Recorder Isolation Filter)...');
+                this.recorderProcessor = new RecorderAudioProcessor();
+                // 連接並取得處理後的 Stream
+                processingSource = await this.recorderProcessor.connect(this.stream);
+                // 使用處理器內部的 Context (如果它有暴露) 或者我們這裡創建新的 AudioContext
+                // 由於 RecorderAudioProcessor 內部建立了 AudioContext 但輸出是 Stream，
+                // 我們可以用該 Stream 在我們的主要 Context 中繼續處理 (Pitch Detection 等)。
+                // 注意：AudioContext 必須是用戶互動觸發 resume，這裡假設 init 是由點擊觸發。
+            } else {
+                processingSource = this.stream;
+            }
+
+            this.context = new AudioContext();
+            await this.context.audioWorklet.addModule('/audio-processor.js');
+
+            const source = this.context.createMediaStreamSource(processingSource);
 
             this.workletNode = new AudioWorkletNode(this.context, 'audio-processor');
 
@@ -81,18 +91,39 @@ export class AudioEngine {
                 }
             };
 
-            // 音頻處理鏈: source -> 高通 -> 低通 -> worklet
-            source.connect(this.highPassFilter);
-            this.highPassFilter.connect(this.lowPassFilter);
-            this.lowPassFilter.connect(this.workletNode);
+            // 建立處理鏈
+            if (instrumentMode === 'recorder') {
+                // 如果是直笛模式，RecorderAudioProcessor 已經做了濾波和降噪
+                // 我們只需直接連到分析用的 Worklet
+                // Source (Clean Stream) -> Worklet (Analysis)
+                source.connect(this.workletNode);
+                console.log('✅ Audio Engine 已初始化 (直笛專用模式 - 已透過 RecorderAudioProcessor 淨化)');
+            } else {
+                // 標準模式：Source -> HighPass -> LowPass -> Worklet
+                this.highPassFilter = this.context.createBiquadFilter();
+                this.highPassFilter.type = 'highpass';
+                this.highPassFilter.frequency.value = highPassFreq;
+                this.highPassFilter.Q.value = 1.0;
 
-            console.log('✅ Audio Engine 已初始化（長笛專用模式）');
-            console.log(`   - 高通濾波器: ${highPassFreq} Hz（排除低頻噪音）`);
-            console.log(`   - 低通濾波器: ${lowPassFreq} Hz（排除高頻噪音）`);
+                this.lowPassFilter = this.context.createBiquadFilter();
+                this.lowPassFilter.type = 'lowpass';
+                this.lowPassFilter.frequency.value = lowPassFreq;
+                this.lowPassFilter.Q.value = 1.0;
+
+                source.connect(this.highPassFilter);
+                this.highPassFilter.connect(this.lowPassFilter);
+                this.lowPassFilter.connect(this.workletNode);
+
+                console.log('✅ Audio Engine 已初始化 (標準模式)');
+                console.log(`   - 高通: ${highPassFreq} Hz, 低通: ${lowPassFreq} Hz`);
+            }
+
             console.log(`   - 噪音門限: ${(this.noiseGateThreshold * 100).toFixed(1)}%`);
-            console.log(`   - 樂器模式: ${instrumentMode}`);
+
         } catch (error) {
             console.error('❌ Audio Engine 初始化失敗:', error);
+            // 清理資源，避免 Context 殘留
+            this.stop();
             throw error;
         }
     }
@@ -140,6 +171,18 @@ export class AudioEngine {
         }
     }
 
+    /**
+     * 控制直笛專用濾波器開關
+     */
+    setRecorderFilterEnabled(enabled: boolean) {
+        if (this.recorderProcessor) {
+            // enabled = true means active (NOT bypassed)
+            // enabled = false means bypassed
+            this.recorderProcessor.setBypass(!enabled);
+            console.log(`🔧 直笛濾波器: ${enabled ? '開啟' : '關閉 (Bypass)'}`);
+        }
+    }
+
     suspend() {
         this.context?.suspend();
     }
@@ -150,6 +193,7 @@ export class AudioEngine {
 
     stop() {
         this.context?.close();
+        this.recorderProcessor?.close(); // 清理直笛專用處理器
         this.stream?.getTracks().forEach(track => track.stop());
     }
 }

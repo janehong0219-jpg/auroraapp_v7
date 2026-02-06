@@ -5,7 +5,7 @@
 import { useState, useEffect, useRef } from 'react';
 import type { PracticeSession } from '../utils/generatePracticeData';
 import { calculateStatistics } from '../utils/generatePracticeData';
-import { fetchPracticeSessions } from '../services/PracticeSessionService';
+import { practiceSessionService } from '../services/PracticeSessionService';
 
 interface PracticeAnalyticsProps {
     onClose?: () => void;
@@ -26,8 +26,33 @@ export function PracticeAnalytics({ onClose }: PracticeAnalyticsProps) {
     const loadSessions = async () => {
         try {
             setLoading(true);
-            const data = await fetchPracticeSessions(100);
-            setSessions(data);
+            // Use local storage data and convert to expected format
+            const localData = practiceSessionService.loadSessionsFromLocal();
+            // Convert to PracticeSession format expected by this component
+            const convertedData: any[] = localData.map(s => ({
+                id: s.id,
+                timestamp: new Date(s.createdAt).getTime(),
+                duration: Math.round(s.duration / 60), // Convert seconds to minutes for this component
+                instrument: s.instrument,
+                practiceType: 'mixed', // Default value
+                overallScore: s.summary.totalScore,
+                pitchAccuracy: {
+                    inTunePercentage: s.summary.pitchScore,
+                    averageDeviation: s.summary.pitchStats.avgCentsDeviation,
+                    stability: (100 - s.summary.pitchStats.stabilityScore) / 10 // Convert 0-100 to 0-10 scale
+                },
+                toneQuality: {
+                    harmonicsScore: s.summary.timbreScore,
+                    spectralCentroid: s.summary.timbreStats.avgSpectralCentroid,
+                    consistency: s.summary.timbreStats.timbreConsistency * 100
+                },
+                postureMetrics: {
+                    embouchureCorrectness: 85, // Mock data
+                    shoulderBalance: 80,       // Mock data
+                    overallPosture: 82         // Mock data
+                }
+            }));
+            setSessions(convertedData);
             setError(null);
         } catch (err) {
             console.error(err);
@@ -349,8 +374,8 @@ export function PracticeAnalytics({ onClose }: PracticeAnalyticsProps) {
                         key={metric.key}
                         onClick={() => setSelectedMetric(metric.key)}
                         className={`px-4 py-2 rounded-full text-sm font-semibold transition-all ${selectedMetric === metric.key
-                                ? 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-white shadow-md'
-                                : 'bg-white/50 text-slate-600 hover:bg-white/80 border border-slate-200'
+                            ? 'bg-gradient-to-r from-emerald-500 to-cyan-500 text-white shadow-md'
+                            : 'bg-white/50 text-slate-600 hover:bg-white/80 border border-slate-200'
                             }`}
                     >
                         {metric.icon} {metric.label}

@@ -36,36 +36,35 @@ export const CameraView: React.FC<CameraViewProps> = ({ monitoringMode, onMetric
         }
 
         async function setupAI() {
-            const detector = new FaceDetector();
+            const detector = FaceDetector.getInstance();
             await detector.init();
             detectorRef.current = detector;
 
-            // 初始化姿勢偵測器（僅長笛模式）
-            if (monitoringMode === 'flute') {
-                try {
-                    const postureDetector = new PostureDetector();
-                    await postureDetector.init();
-                    postureDetectorRef.current = postureDetector;
-                    console.log('✅ PostureDetector initialized');
+            // 初始化姿勢偵測器（適用於所有模式）
+            // if (monitoringMode === 'flute') { // Restriction removed as per user request
+            try {
+                const postureDetector = PostureDetector.getInstance();
+                await postureDetector.init();
+                postureDetectorRef.current = postureDetector;
+                console.log('✅ PostureDetector initialized');
 
-                    // 獨立的姿勢偵測循環 - 每3秒偵測一次（不阻塞渲染）
-                    postureIntervalRef.current = setInterval(async () => {
-                        if (postureDetectorRef.current && videoRef.current && videoRef.current.readyState === 4) {
-                            try {
-                                const metrics = await postureDetectorRef.current.detect(videoRef.current);
-                                if (metrics) {
-                                    if (onShoulderMetricsUpdate) {
-                                        onShoulderMetricsUpdate(metrics);
-                                    }
+                // 獨立的姿勢偵測循環 - 每3秒偵測一次（不阻塞渲染）
+                postureIntervalRef.current = setInterval(async () => {
+                    if (postureDetectorRef.current && videoRef.current && videoRef.current.readyState === 4) {
+                        try {
+                            const metrics = await postureDetectorRef.current.detect(videoRef.current);
+                            if (metrics) {
+                                if (onShoulderMetricsUpdate) {
+                                    onShoulderMetricsUpdate(metrics);
                                 }
-                            } catch (err) {
-                                console.warn('Posture detection error:', err);
                             }
+                        } catch (err) {
+                            console.warn('Posture detection error:', err);
                         }
-                    }, 3000); // 每3秒偵測一次
-                } catch (error) {
-                    console.warn('PostureDetector init failed:', error);
-                }
+                    }
+                }, 3000); // 每3秒偵測一次
+            } catch (error) {
+                console.warn('PostureDetector init failed:', error);
             }
 
             setIsAiReady(true);
@@ -77,7 +76,8 @@ export const CameraView: React.FC<CameraViewProps> = ({ monitoringMode, onMetric
         return () => {
             if (requestRef.current) cancelAnimationFrame(requestRef.current);
             if (postureIntervalRef.current) clearInterval(postureIntervalRef.current);
-            if (postureDetectorRef.current) postureDetectorRef.current.dispose();
+            // Don't dispose singleton instances to keep them warm
+            if (postureDetectorRef.current) postureDetectorRef.current.resetBaseline();
             if (videoRef.current && videoRef.current.srcObject) {
                 const stream = videoRef.current.srcObject as MediaStream;
                 stream.getTracks().forEach(track => track.stop());

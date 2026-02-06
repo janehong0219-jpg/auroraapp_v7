@@ -2,7 +2,6 @@ import { useState, useEffect, useRef } from 'react'
 import { AudioEngine } from './audio/AudioEngine'
 import { AudioAnalyzer } from './audio/Analyzer'
 import Visualizer, { type VisualizerHandle, type VisualizerTheme } from './visualizer/Visualizer'
-import { DiminuendoTrainer } from './components/DiminuendoTrainer'
 import { CameraView } from './components/CameraView'
 import PracticeLog from './components/PracticeLog'
 import TrebleClefIcon from './components/TrebleClefIcon'
@@ -14,6 +13,10 @@ import { PracticeDataBuffer, type PitchPoint, type VolumePoint } from './utils/P
 import { INSTRUMENT_CONFIGS, type InstrumentType } from './utils/InstrumentConfig'
 import { type UnifiedEmbouchureMetrics } from './ai/embouchureLogic'
 import { type ShoulderMetrics } from './ai/PostureDetector'
+import { ScoringFactory } from './scoring/ScoringFactory'
+import { type EngineScore, type AudioAnalysisData } from './scoring/ScoringEngine'
+import { EngineScoreDisplay } from './components/EngineScoreDisplay'
+import { InstrumentInfoModal } from './components/InstrumentInfoModal'
 
 interface HistoryItem {
   id: string;
@@ -58,7 +61,7 @@ function App() {
   const [noiseSuppression, setNoiseSuppression] = useState({
     enabled: true,
     highPassCutoff: 150,      // Hz
-    noiseGateThreshold: 0.01  // 1%
+    noiseGateThreshold: 0.005 // 0.5% (降低門檻以確保收到訊號)
   });
 
   const [history, setHistory] = useState<HistoryItem[]>(() => {
@@ -95,6 +98,10 @@ function App() {
   const pitchHistory = useRef<number[]>([]);
   const practiceBuffer = useRef<PracticeDataBuffer>(new PracticeDataBuffer());
   const [practiceStability, setPracticeStability] = useState<number>(0);
+
+  // 評分引擎狀態
+  const [engineScore, setEngineScore] = useState<EngineScore | null>(null);
+  const [showInstrumentInfo, setShowInstrumentInfo] = useState(false);
 
   useEffect(() => {
     analyzerRef.current = new AudioAnalyzer(1024); // 最快響應速度
@@ -207,20 +214,50 @@ function App() {
             // Update practice stability
             const newStability = practiceBuffer.current.calculateStability();
             setPracticeStability(newStability);
+
+            // 評分引擎分析 (使用 ScoringFactory 支援所有樂器)
+            if (harmonics && noteData) {
+              const analysisData: AudioAnalysisData = {
+                frequency: pitch,
+                harmonics: [harmonics.f1, harmonics.f2, harmonics.f3],
+                rms: currentVolume,
+                spectralCentroid: toneResonance?.centroid || 0,
+                pitchStability: stability,
+                pitchDeviation: noteData.cents,
+                timeData: data // 時域數據用於起音分析
+              };
+
+              try {
+                const engine = ScoringFactory.getEngine(selectedInstrument);
+                const score = engine.analyze(analysisData);
+                setEngineScore(score);
+              } catch (error) {
+                console.error('評分引擎分析錯誤:', error);
+              }
+            } else {
+              // 無音高時清空評分
+              setEngineScore(null);
+            }
           } else {
             pitchHistory.current = [];
             setPitchStability(null);
             setHarmonics(null);
+            setEngineScore(null); // 無音高時清空評分
           }
         }, noiseSuppression.enabled ? {
           highPassCutoff: noiseSuppression.highPassCutoff,
-          noiseGateThreshold: noiseSuppression.noiseGateThreshold
+          noiseGateThreshold: noiseSuppression.noiseGateThreshold,
+          // Map instrument types to audio engine modes
+          instrumentMode: selectedInstrument === 'vocal' ? 'vocal' :
+            selectedInstrument === 'recorder' ? 'recorder' :
+              ['flute', 'clarinet', 'saxophone', 'ocarina', 'chinese-flute'].includes(selectedInstrument) ? 'flute' : 'general'
         } : undefined);
         setIsStarted(true);
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error("Failed to start audio", e);
-      alert("啟動失敗，請檢查權限設定。");
+      // 詳細錯誤提示
+      alert(`啟動失敗: ${e.message || e}\n請確認：\n1. 麥克風權限已允許\n2. 麥克風裝置正常\n3. 嘗試重新整理網頁`);
     }
   };
 
@@ -368,13 +405,32 @@ function App() {
               <button
                 onClick={() => setNoiseSuppression({ ...noiseSuppression, enabled: !noiseSuppression.enabled })}
                 className={`w-8 h-8 flex items-center justify-center rounded-full transition-all ${noiseSuppression.enabled ? 'bg-emerald-100 text-emerald-600 dark:bg-emerald-900/50 dark:text-emerald-400' : 'bg-slate-200 text-slate-400 dark:bg-slate-700 dark:text-slate-500'}`}
-                title="噪音抑制"
+                title={noiseSuppression.enabled ? "噪音抑制已開啟" : "噪音抑制已關閉"}
               >
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
                   <path d="M10 2a6 6 0 00-6 6v3.586l-.707.707A1 1 0 004 14h12a1 1 0 00.707-1.707L16 11.586V8a6 6 0 00-6-6zM10 18a3 3 0 01-3-3h6a3 3 0 01-3 3z" />
                 </svg>
               </button>
             </div>
+
+            {/* Recorder Filter Indicator - Interactive Toggle */}
+            {selectedInstrument === 'recorder' && (
+              <button
+                onClick={() => setNoiseSuppression({ ...noiseSuppression, enabled: !noiseSuppression.enabled })}
+                className={`flex items-center gap-1.5 px-3 py-1.5 border rounded-full transition-all duration-300 ${noiseSuppression.enabled
+                  ? 'bg-emerald-50 dark:bg-emerald-900/30 border-emerald-100 dark:border-emerald-800'
+                  : 'bg-slate-100 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 opacity-70 hover:opacity-100'
+                  }`}
+              >
+                <div className="relative flex h-2 w-2">
+                  <span className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${noiseSuppression.enabled ? 'animate-ping bg-emerald-400' : 'bg-slate-400'}`}></span>
+                  <span className={`relative inline-flex rounded-full h-2 w-2 ${noiseSuppression.enabled ? 'bg-emerald-500' : 'bg-slate-500'}`}></span>
+                </div>
+                <span className={`text-[10px] font-bold tracking-wider uppercase ${noiseSuppression.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                  {noiseSuppression.enabled ? 'Filter ON' : 'Filter OFF'}
+                </span>
+              </button>
+            )}
 
             {/* Night Mode Toggle */}
             <button
@@ -424,206 +480,13 @@ function App() {
           </div>
         </header>
 
-        {/* --- Main Content Grid --- */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start pb-8">
+        {/* --- Main Content --- */}
+        <div className="flex flex-col gap-6 pb-8">
 
-          {/* Left Column */}
-          <div className="lg:col-span-1 flex flex-col gap-8">
+          {/* 第一行：相機監控 + 綜合分析 */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
 
-            {/* 1. Visualizer Card */}
-            <div className={cardClass}>
-              <div className="p-6">
-                <div className={headerClass}>
-                  <div>
-                    <h2 className={titleClass}>
-                      <span className="w-2 h-6 bg-gradient-to-b from-indigo-400 to-cyan-400 rounded-full"></span>
-                      音訊頻譜
-                    </h2>
-                  </div>
-                  <span className={subTitleClass}>Spectrum Analysis</span>
-                </div>
-
-                <div className="relative bg-slate-50/50 dark:bg-slate-950/50 rounded-3xl overflow-hidden border border-slate-100 dark:border-slate-800 h-[320px]">
-                  {mode === 'analysis' ? (
-                    <>
-                      {micEnabled ? (
-                        <div className="h-full w-full">
-                          <Visualizer
-                            ref={visualizerRef}
-                            theme={theme}
-                            pitchHistory={practiceBuffer.current.getPitchHistory()}
-                            volumeHistory={practiceBuffer.current.getVolumeHistory()}
-                            currentStability={practiceStability}
-                            showPracticeOverlay={true}
-                          />
-                        </div>
-                      ) : (
-                        <div className="absolute inset-0 flex items-center justify-center text-slate-400 font-medium">
-                          麥克風已靜音
-                        </div>
-                      )}
-                      {/* Legend Overlay */}
-                      <div className="absolute top-4 right-4 bg-white/80 dark:bg-slate-800/80 backdrop-blur px-3 py-1.5 rounded-lg border border-slate-100 dark:border-slate-700 shadow-sm text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider">
-                        {theme} Mode
-                      </div>
-                    </>
-                  ) : (
-                    <div className="h-full w-full flex items-center justify-center">
-                      <DiminuendoTrainer
-                        currentNote={currentNote}
-                        currentVolume={currentVolume}
-                        isActive={isStarted}
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* 2. Performance Metrics (Pitch & Quality) */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Pitch Card */}
-              <div className={`${cardClass} p-6`}>
-                <div className={headerClass}>
-                  <h3 className={titleClass}>
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-rose-400">
-                      <path fillRule="evenodd" d="M19.952 1.651a.75.75 0 01.298.599V16.303a3 3 0 01-2.176 2.884l-1.32.377a2.553 2.553 0 11-1.403-4.909l2.311-.66a1.5 1.5 0 001.088-1.442V6.994l-9 2.572v9.737a3 3 0 01-2.176 2.884l-1.32.377a2.553 2.553 0 11-1.402-4.909l2.31-.66a1.5 1.5 0 001.088-1.442V5.25a.75.75 0 01.544-.721l10.5-3a.75.75 0 01.658.122z" clipRule="evenodd" />
-                    </svg>
-                    音準監測
-                  </h3>
-                  <span className={subTitleClass}>Pitch</span>
-                </div>
-
-                <div className="flex flex-col items-center justify-center py-2">
-                  <div className={`w-36 h-36 rounded-full bg-gradient-to-b ${Math.abs(currentNote?.deviation || 0) < 5 ? 'from-emerald-50 to-emerald-100 text-emerald-600 dark:from-emerald-900/40 dark:to-emerald-800/20 dark:text-emerald-400' : 'from-slate-50 to-slate-100 text-slate-600 dark:from-slate-800 dark:to-slate-700 dark:text-slate-400'
-                    } flex flex-col items-center justify-center shadow-inner mb-4 relative`}>
-                    <span className="text-6xl font-black tracking-tighter">
-                      {currentNote ? currentNote.note : '--'}
-                    </span>
-                    <span className="text-xs font-mono font-bold opacity-60">
-                      {currentNote ? `${currentNote.frequency.toFixed(1)} Hz` : '0.0 Hz'}
-                    </span>
-                    {/* Cent Deviation Indicator */}
-                    {currentNote && (
-                      <span className={`absolute -top-2 bg-white dark:bg-slate-800 px-2 py-1 rounded-lg shadow-sm border border-slate-100 dark:border-slate-700 text-xs font-bold ${Math.abs(currentNote.deviation) < 5 ? 'text-emerald-500' : 'text-amber-500'
-                        }`}>
-                        {currentNote.cents > 0 ? '+' : ''}{currentNote.cents.toFixed(0)} ct
-                      </span>
-                    )}
-                  </div>
-                  <div className="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-2 overflow-hidden">
-                    <div
-                      className={`h-full transition-all duration-200 ${Math.abs(currentNote?.deviation || 0) < 5 ? 'bg-emerald-400' : 'bg-amber-400'}`}
-                      style={{
-                        width: '100%',
-                        transform: `translateX(${(currentNote?.deviation || 0) * 2}%) scaleX(0.2)`
-                      }}
-                    ></div>
-                  </div>
-                  <p className="text-[10px] text-slate-400 mt-2 font-bold uppercase">Deviation</p>
-                </div>
-              </div>
-
-              {/* Quality Card */}
-              <div className={`${cardClass} p-6`}>
-                <div className={headerClass}>
-                  <h3 className={titleClass}>
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-blue-400">
-                      <path fillRule="evenodd" d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12zm8.706-1.442c1.146-.573 2.437.463 2.126 1.706l-.709 2.836.042-.02a.75.75 0 01.67 1.34l-.04.022c-1.147.573-2.438-.463-2.127-1.706l.71-2.836-.042.02a.75.75 0 11-.671-1.34l.041-.022zM12 9a.75.75 0 100-1.5.75.75 0 000 1.5z" clipRule="evenodd" />
-                    </svg>
-                    音質分析
-                  </h3>
-                  <span className={subTitleClass}>Quality</span>
-                </div>
-
-                <div className="space-y-6 pt-2">
-                  <div>
-                    <div className="flex justify-between mb-2">
-                      <span className="text-sm font-bold text-slate-600 dark:text-slate-400">共鳴飽滿度</span>
-                      <span className="text-sm font-bold text-blue-500">{harmonics ? (harmonics.score * 100).toFixed(0) : 0}%</span>
-                    </div>
-                    <div className="h-3 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                      <div
-                        style={{ width: `${harmonics ? (harmonics.score * 100) : 0}%` }}
-                        className="h-full bg-gradient-to-r from-blue-400 to-cyan-300 rounded-full transition-all duration-500"
-                      ></div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between mb-2">
-                      <span className="text-sm font-bold text-slate-600 dark:text-slate-400">吹奏穩定性</span>
-                      <span className="text-sm font-bold text-indigo-500">{pitchStability ? pitchStability.toFixed(1) : '--'}</span>
-                    </div>
-                    <div className="h-3 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
-                      <div
-                        style={{ width: `${Math.max(0, 100 - (pitchStability || 0) * 10)}%` }}
-                        className="h-full bg-gradient-to-r from-indigo-400 to-purple-300 rounded-full transition-all duration-500"
-                      ></div>
-                    </div>
-                  </div>
-
-                  {toneQuality && (
-                    <div className="flex gap-2 pt-2">
-                      <div className="px-3 py-1 bg-slate-50 dark:bg-slate-800 rounded-lg border border-slate-100 dark:border-slate-700 text-xs font-bold text-slate-500 dark:text-slate-400 flex-1 text-center">
-                        亮度 {toneQuality.brightness}%
-                      </div>
-                      <div className="px-3 py-1 bg-slate-50 dark:bg-slate-800 rounded-lg border border-slate-100 dark:border-slate-700 text-xs font-bold text-slate-500 dark:text-slate-400 flex-1 text-center">
-                        豐富 {toneQuality.richness}%
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Resonance Detail Card (Only for Instruments) */}
-            {selectedInstrument !== 'vocal' && toneResonance && isStarted && (
-              <div className={`${cardClass} p-6`}>
-                <div className={headerClass}>
-                  <h3 className={titleClass}>
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-purple-400">
-                      <path d="M12 15a3 3 0 100-6 3 3 0 000 6z" />
-                      <path fillRule="evenodd" d="M1.323 11.447C2.811 6.976 7.028 3.75 12.001 3.75c4.97 0 9.185 3.223 10.675 7.69.12.362.12.752 0 1.113-1.487 4.471-5.705 7.697-10.677 7.697-4.97 0-9.186-3.223-10.675-7.69a1.762 1.762 0 010-1.113zM17.25 12a5.25 5.25 0 11-10.5 0 5.25 5.25 0 0110.5 0z" clipRule="evenodd" />
-                    </svg>
-                    共鳴詳細
-                  </h3>
-                  <span className={subTitleClass}>Resonance</span>
-                </div>
-
-                <div className="flex items-center gap-6">
-                  <div className="flex-1">
-                    <div className="flex items-center gap-3 mb-2">
-                      <span className={`text-2xl font-black ${toneResonance.quality === 'balanced' ? 'text-emerald-500' :
-                        toneResonance.quality === 'warm' ? 'text-blue-500' : 'text-amber-500'
-                        }`}>
-                        {toneResonance.quality === 'balanced' ? '均衡完美' :
-                          toneResonance.quality === 'warm' ? '溫暖厚實' :
-                            toneResonance.quality === 'bright' ? '明亮尖銳' : '音色粗糙'}
-                      </span>
-                      <span className="px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px] font-bold rounded uppercase">
-                        Score: {toneResonance.score}
-                      </span>
-                    </div>
-                    <p className="text-sm text-slate-600 dark:text-slate-400 font-medium leading-relaxed">
-                      {toneResonance.advice}
-                    </p>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-xs text-slate-400 font-bold uppercase mb-1">Centroid</div>
-                    <div className="text-xl font-mono text-slate-700 dark:text-slate-200 font-bold">{toneResonance.centroid.toFixed(0)} Hz</div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-          </div>
-
-
-          {/* Right Column */}
-          <div className="lg:col-span-1 flex flex-col gap-8">
-
-            {/* Camera Monitor Card */}
+            {/* 1. Camera Monitor Card */}
             <div className={`${cardClass} p-6`}>
               <div className={headerClass}>
                 <div className="flex items-center gap-3">
@@ -643,7 +506,7 @@ function App() {
                 <span className={subTitleClass}>Monitor</span>
               </div>
 
-              <div className="relative rounded-3xl overflow-hidden bg-black h-[300px] shadow-inner group">
+              <div className="relative rounded-3xl overflow-hidden bg-black h-[400px] shadow-inner group">
                 {showCamera ? (
                   <>
                     <CameraView
@@ -651,63 +514,257 @@ function App() {
                       onMetricsUpdate={setEmbouchureMetrics}
                       onShoulderMetricsUpdate={setShoulderMetrics}
                     />
-                    {/* Metrics Overlay inside Camera */}
-                    <div className="absolute bottom-4 left-4 right-4 flex gap-2 overflow-x-auto pb-1 hide-scrollbar">
+                    <div className="absolute bottom-2 left-2 right-2 flex gap-2 overflow-x-auto pb-1 hide-scrollbar">
                       {embouchureMetrics?.mode === 'vocal' && embouchureMetrics.vocal && (
                         <>
-                          <div className="bg-black/60 backdrop-blur-md rounded-xl p-3 min-w-[80px] text-center border border-white/10">
-                            <div className="text-[10px] text-white/60 font-bold uppercase mb-1">開口</div>
-                            <div className="text-lg text-white font-mono font-bold">{embouchureMetrics.vocal.aperture.toFixed(1)}</div>
+                          <div className="bg-black/60 backdrop-blur-md rounded-xl p-2 min-w-[70px] text-center border border-white/10">
+                            <div className="text-[9px] text-white/60 font-bold uppercase mb-1">開口</div>
+                            <div className="text-sm text-white font-mono font-bold">{embouchureMetrics.vocal.aperture.toFixed(1)}</div>
                           </div>
-                          <div className="bg-black/60 backdrop-blur-md rounded-xl p-3 min-w-[80px] text-center border border-white/10">
-                            <div className="text-[10px] text-white/60 font-bold uppercase mb-1">寬度</div>
-                            <div className="text-lg text-white font-mono font-bold">{embouchureMetrics.vocal.width.toFixed(1)}</div>
+                          <div className="bg-black/60 backdrop-blur-md rounded-xl p-2 min-w-[70px] text-center border border-white/10">
+                            <div className="text-[9px] text-white/60 font-bold uppercase mb-1">寬度</div>
+                            <div className="text-sm text-white font-mono font-bold">{embouchureMetrics.vocal.width.toFixed(1)}</div>
                           </div>
                         </>
                       )}
-
-                      {/* Instrumental Metrics simplified */}
                       {embouchureMetrics?.mode === 'flute' && embouchureMetrics.flute && (
-                        <div className={`bg-black/60 backdrop-blur-md rounded-xl p-3 flex-1 border ${embouchureMetrics.flute.isTooTight ? 'border-red-500/50' : 'border-white/10'}`}>
-                          <div className="text-[10px] text-white/60 font-bold uppercase mb-1">狀態檢查</div>
-                          <div className={`text-sm font-bold ${embouchureMetrics.flute.isTooTight ? 'text-red-400' : 'text-emerald-400'}`}>
-                            {embouchureMetrics.flute.isTooTight ? '嘴型過緊' : '放鬆良好'}
+                        <div className={`bg-black/60 backdrop-blur-md rounded-xl p-2 flex-1 border ${embouchureMetrics.flute.isTooTight ? 'border-red-500/50' : 'border-white/10'}`}>
+                          <div className="text-[9px] text-white/60 font-bold uppercase mb-1">狀態</div>
+                          <div className={`text-xs font-bold ${embouchureMetrics.flute.isTooTight ? 'text-red-400' : 'text-emerald-400'}`}>
+                            {embouchureMetrics.flute.isTooTight ? '過緊' : '良好'}
                           </div>
                         </div>
+                      )}
+                      {embouchureMetrics?.mode === 'reed' && embouchureMetrics.reed && (
+                        <>
+                          <div className={`bg-black/60 backdrop-blur-md rounded-xl p-2 flex-1 border ${embouchureMetrics.reed.isPuffingCheeks ? 'border-red-500/50' : 'border-white/10'}`}>
+                            <div className="text-[9px] text-white/60 font-bold uppercase mb-1">鼓腮檢測</div>
+                            <div className={`text-xs font-bold ${embouchureMetrics.reed.isPuffingCheeks ? 'text-red-400' : 'text-emerald-400'}`}>
+                              {embouchureMetrics.reed.isPuffingCheeks ? '鼓腮中' : '正常'}
+                            </div>
+                          </div>
+                          <div className={`bg-black/60 backdrop-blur-md rounded-xl p-2 flex-1 border ${embouchureMetrics.reed.isJawTight ? 'border-amber-500/50' : 'border-white/10'}`}>
+                            <div className="text-[9px] text-white/60 font-bold uppercase mb-1">下顎放鬆</div>
+                            <div className={`text-xs font-bold ${embouchureMetrics.reed.isJawTight ? 'text-amber-400' : 'text-emerald-400'}`}>
+                              {embouchureMetrics.reed.isJawTight ? '過緊' : '良好'}
+                            </div>
+                          </div>
+                        </>
                       )}
                     </div>
                   </>
                 ) : (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center text-white/30 gap-3">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-10 h-10">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center text-white/30 gap-2">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-8 h-8">
                       <path strokeLinecap="round" strokeLinejoin="round" d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88" />
                     </svg>
-                    <span className="text-sm font-bold tracking-widest uppercase">Camera Off</span>
+                    <span className="text-xs font-bold tracking-widest uppercase">Camera Off</span>
                   </div>
                 )}
               </div>
 
-              {/* Posture Advice below Camera */}
-              {selectedInstrument === 'flute' && showCamera && shoulderMetrics && !shoulderMetrics.isRelaxed && (
-                <div className="mt-4 bg-red-50 dark:bg-red-900/30 border border-red-100 dark:border-red-900/50 rounded-2xl p-4 flex items-start gap-3">
-                  <span className="text-xl">⚠️</span>
+              {(selectedInstrument === 'flute' || selectedInstrument === 'recorder') && showCamera && shoulderMetrics && !shoulderMetrics.isRelaxed && (
+                <div className="mt-3 bg-red-50 dark:bg-red-900/30 border border-red-100 dark:border-red-900/50 rounded-xl p-3 flex items-start gap-2">
+                  <span className="text-lg">⚠️</span>
                   <div>
-                    <h4 className="text-sm font-bold text-red-800 dark:text-red-300 mb-1">姿勢修正提示</h4>
-                    <p className="text-xs text-red-600 dark:text-red-400 font-medium">{shoulderMetrics.message}</p>
+                    <h4 className="text-xs font-bold text-red-800 dark:text-red-300 mb-1">姿勢提示</h4>
+                    <p className="text-[10px] text-red-600 dark:text-red-400 font-medium">{shoulderMetrics.message}</p>
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Instrument Selection Card */}
+            {/* 2. 綜合分析卡片（聲音波形 + 音準 + 音質）*/}
             <div className={`${cardClass} p-6`}>
               <div className={headerClass}>
                 <h3 className={titleClass}>
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-amber-400">
-                    <path fillRule="evenodd" d="M19.902 4.098a3.75 3.75 0 00-5.304 0l-4.5 4.5a3.75 3.75 0 001.035 6.037.75.75 0 01-.646 1.352 5.25 5.25 0 01-1.449-8.45l4.5-4.5a5.25 5.25 0 117.424 7.424l-1.757 1.757a.75.75 0 11-1.06-1.06l1.757-1.757a3.75 3.75 0 000-5.304zm-7.389 4.291a3.75 3.75 0 00-5.304 0l-4.5 4.5a3.75 3.75 0 001.035 6.037.75.75 0 01-.646 1.352 5.25 5.25 0 01-1.449-8.45l4.5-4.5a5.25 5.25 0 017.364 0z" clipRule="evenodd" />
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-indigo-400">
+                    <path fillRule="evenodd" d="M19.952 1.651a.75.75 0 01.298.599V16.303a3 3 0 01-2.176 2.884l-1.32.377a2.553 2.553 0 11-1.403-4.909l2.311-.66a1.5 1.5 0 001.088-1.442V6.994l-9 2.572v9.737a3 3 0 01-2.176 2.884l-1.32.377a2.553 2.553 0 11-1.402-4.909l2.31-.66a1.5 1.5 0 001.088-1.442V5.25a.75.75 0 01.544-.721l10.5-3a.75.75 0 01.658.122z" clipRule="evenodd" />
                   </svg>
-                  樂器模式
+                  聲音分析
                 </h3>
+                <span className={subTitleClass}>Audio Analysis</span>
+              </div>
+
+              <div className="space-y-4">
+                {/* 聲音波形區域 */}
+                <div>
+                  <h4 className="text-xs font-bold text-slate-500 dark:text-slate-400 mb-2 uppercase tracking-wide">聲音波形</h4>
+                  <div className="relative bg-slate-50/50 dark:bg-slate-950/50 rounded-2xl overflow-hidden border border-slate-100 dark:border-slate-800 h-[100px]">
+                    {mode === 'analysis' ? (
+                      <>
+                        {micEnabled ? (
+                          <div className="h-full w-full">
+                            <Visualizer
+                              ref={visualizerRef}
+                              theme={theme}
+                              pitchHistory={practiceBuffer.current.getPitchHistory()}
+                              volumeHistory={practiceBuffer.current.getVolumeHistory()}
+                              currentStability={practiceStability}
+                              showPracticeOverlay={false}
+                            />
+                          </div>
+                        ) : (
+                          <div className="absolute inset-0 flex items-center justify-center">
+                            <div className="text-center space-y-2">
+                              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600">
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M12 18.75a6 6 0 006-6v-1.5m-6 7.5a6 6 0 01-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 01-3-3V4.5a3 3 0 116 0v8.25a3 3 0 01-3 3z" />
+                              </svg>
+                              <p className="text-xs font-bold text-slate-400 dark:text-slate-500">麥克風已靜音</p>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="absolute inset-0 flex items-center justify-center">
+                        <p className="text-xs font-bold text-slate-400 dark:text-slate-500">練習模式不支援即時分析</p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {/* 音準區域（圓形） */}
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-500 dark:text-slate-400 mb-2 uppercase tracking-wide">音準</h4>
+                    <div className="flex flex-col items-center">
+                      <div className={`w-28 h-28 rounded-full bg-gradient-to-b ${Math.abs(currentNote?.deviation || 0) < 5 ? 'from-emerald-50 to-emerald-100 text-emerald-600 dark:from-emerald-900/40 dark:to-emerald-800/20 dark:text-emerald-400' : 'from-slate-50 to-slate-100 text-slate-600 dark:from-slate-800 dark:to-slate-700 dark:text-slate-400'
+                        } flex flex-col items-center justify-center shadow-inner mb-3 relative`}>
+                        <span className="text-5xl font-black tracking-tighter">
+                          {currentNote ? currentNote.note : '--'}
+                        </span>
+                        <span className="text-[10px] font-mono font-bold opacity-60">
+                          {currentNote ? `${currentNote.frequency.toFixed(1)} Hz` : '0.0 Hz'}
+                        </span>
+                        {currentNote && (
+                          <span className={`absolute -top-2 bg-white dark:bg-slate-800 px-2 py-0.5 rounded-lg shadow-sm border border-slate-100 dark:border-slate-700 text-[10px] font-bold ${Math.abs(currentNote.deviation) < 5 ? 'text-emerald-500' : 'text-amber-500'
+                            }`}>
+                            {currentNote.cents > 0 ? '+' : ''}{currentNote.cents.toFixed(0)} ct
+                          </span>
+                        )}
+                      </div>
+                      <div className="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-1.5 overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-200 ${Math.abs(currentNote?.deviation || 0) < 5 ? 'bg-emerald-400' : 'bg-amber-400'}`}
+                          style={{
+                            width: '100%',
+                            transform: `translateX(${(currentNote?.deviation || 0) * 2}%) scaleX(0.2)`
+                          }}
+                        ></div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 音質區域（長形） */}
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-500 dark:text-slate-400 mb-2 uppercase tracking-wide">音質</h4>
+                    <div className="space-y-3">
+                      <div>
+                        <div className="flex justify-between mb-1.5">
+                          <span className="text-xs font-bold text-slate-600 dark:text-slate-400">共鳴飽滿度</span>
+                          <span className="text-xs font-bold text-blue-500">{harmonics ? (harmonics.score * 100).toFixed(0) : 0}%</span>
+                        </div>
+                        <div className="h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            style={{ width: `${harmonics ? (harmonics.score * 100) : 0}%` }}
+                            className="h-full bg-gradient-to-r from-blue-400 to-cyan-300 rounded-full transition-all duration-500"
+                          ></div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between mb-1.5">
+                          <span className="text-xs font-bold text-slate-600 dark:text-slate-400">吹奏穩定性</span>
+                          <span className="text-xs font-bold text-indigo-500">{pitchStability ? pitchStability.toFixed(1) : '--'}</span>
+                        </div>
+                        <div className="h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            style={{ width: `${Math.max(0, 100 - (pitchStability || 0) * 10)}%` }}
+                            className="h-full bg-gradient-to-r from-indigo-400 to-purple-300 rounded-full transition-all duration-500"
+                          ></div>
+                        </div>
+                      </div>
+
+                      {toneQuality && (
+                        <div className="flex gap-2 pt-1">
+                          <div className="px-2 py-1 bg-slate-50 dark:bg-slate-800 rounded-lg border border-slate-100 dark:border-slate-700 text-[10px] font-bold text-slate-500 dark:text-slate-400 flex-1 text-center">
+                            亮度 {toneQuality.brightness}%
+                          </div>
+                          <div className="px-2 py-1 bg-slate-50 dark:bg-slate-800 rounded-lg border border-slate-100 dark:border-slate-700 text-[10px] font-bold text-slate-500 dark:text-slate-400 flex-1 text-center">
+                            豐富 {toneQuality.richness}%
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 共鳴詳細卡片 */}
+          {selectedInstrument !== 'vocal' && toneResonance && isStarted && (
+            <div className={`${cardClass} p-6`}>
+              <div className={headerClass}>
+                <h3 className={titleClass}>
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-purple-400">
+                    <path d="M12 15a3 3 0 100-6 3 3 0 000 6z" />
+                    <path fillRule="evenodd" d="M1.323 11.447C2.811 6.976 7.028 3.75 12.001 3.75c4.97 0 9.185 3.223 10.675 7.69.12.362.12.752 0 1.113-1.487 4.471-5.705 7.697-10.677 7.697-4.97 0-9.186-3.223-10.675-7.69a1.762 1.762 0 010-1.113zM17.25 12a5.25 5.25 0 11-10.5 0 5.25 5.25 0 0110.5 0z" clipRule="evenodd" />
+                  </svg>
+                  共鳴詳細
+                </h3>
+                <span className={subTitleClass}>Resonance</span>
+              </div>
+
+              <div className="flex items-center gap-6">
+                <div className="flex-1">
+                  <div className="flex items-center gap-3 mb-2">
+                    <span className={`text-2xl font-black ${toneResonance.quality === 'balanced' ? 'text-emerald-500' :
+                      toneResonance.quality === 'warm' ? 'text-blue-500' : 'text-amber-500'
+                      }`}>
+                      {toneResonance.quality === 'balanced' ? '均衡完美' :
+                        toneResonance.quality === 'warm' ? '溫暖厚實' :
+                          toneResonance.quality === 'bright' ? '明亮尖銳' : '音色粗糙'}
+                    </span>
+                    <span className="px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px] font-bold rounded uppercase">
+                      Score: {toneResonance.score}
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-600 dark:text-slate-400 font-medium leading-relaxed">
+                    {toneResonance.advice}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <div className="text-xs text-slate-400 font-bold uppercase mb-1">Centroid</div>
+                  <div className="text-xl font-mono text-slate-700 dark:text-slate-200 font-bold">{toneResonance.centroid.toFixed(0)} Hz</div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 其他功能區 - 2列布局 */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className={`${cardClass} p-6`}>
+              <div className={headerClass}>
+                <div className="flex items-center gap-2">
+                  <h3 className={titleClass}>
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5 text-amber-400">
+                      <path fillRule="evenodd" d="M19.902 4.098a3.75 3.75 0 00-5.304 0l-4.5 4.5a3.75 3.75 0 001.035 6.037.75.75 0 01-.646 1.352 5.25 5.25 0 01-1.449-8.45l4.5-4.5a5.25 5.25 0 117.424 7.424l-1.757 1.757a.75.75 0 11-1.06-1.06l1.757-1.757a3.75 3.75 0 000-5.304zm-7.389 4.291a3.75 3.75 0 00-5.304 0l-4.5 4.5a3.75 3.75 0 001.035 6.037.75.75 0 01-.646 1.352 5.25 5.25 0 01-1.449-8.45l4.5-4.5a5.25 5.25 0 017.364 0z" clipRule="evenodd" />
+                    </svg>
+                    樂器模式
+                  </h3>
+                  {(selectedInstrument === 'flute' || selectedInstrument === 'recorder') && (
+                    <button
+                      onClick={() => setShowInstrumentInfo(true)}
+                      className="ml-2 w-6 h-6 flex items-center justify-center rounded-full bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-200 dark:hover:bg-blue-900/50 transition-colors"
+                      title="查看樂器特色"
+                    >
+                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+                        <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a.75.75 0 000 1.5h.253a.25.25 0 01.244.304l-.459 2.066A1.75 1.75 0 0010.747 15H11a.75.75 0 000-1.5h-.253a.25.25 0 01-.244-.304l.459-2.066A1.75 1.75 0 009.253 9H9z" clipRule="evenodd" />
+                      </svg>
+                    </button>
+                  )}
+                </div>
                 <span className={subTitleClass}>Instrument</span>
               </div>
 
@@ -757,9 +814,27 @@ function App() {
               </div>
             )}
 
+            {/* AI Scoring Engine Display */}
+            {engineScore && (
+              <div className="lg:col-span-2">
+                <EngineScoreDisplay
+                  engineName={ScoringFactory.getEngine(selectedInstrument).getName()}
+                  engineCode={ScoringFactory.getEngine(selectedInstrument).getCode()}
+                  score={engineScore}
+                />
+              </div>
+            )}
+
           </div>
 
         </div>
+
+        {/* Instrument Info Modal */}
+        <InstrumentInfoModal
+          instrument={selectedInstrument}
+          isOpen={showInstrumentInfo}
+          onClose={() => setShowInstrumentInfo(false)}
+        />
 
         {/* History Gallery - Separate Section at Bottom */}
         {history.length > 0 && (

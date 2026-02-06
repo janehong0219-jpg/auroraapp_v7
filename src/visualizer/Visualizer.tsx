@@ -250,7 +250,27 @@ const Visualizer = forwardRef<VisualizerHandle, VisualizerProps>(({
             // Note: magnitudes are 0-255.
             for (let i = 0; i < magnitudes.length; i++) {
                 const value = magnitudes[i];
-                const barHeight = Math.min((value / 255) * height * 1.2, height);
+
+                // Convert to Decibels
+                // Add epsilon to avoid log(0)
+                const epsilon = 1e-6;
+                const db = 20 * Math.log10(value + epsilon);
+
+                // Map dB to height
+                // Assume noise floor around -60dB, peak around +40dB to +60dB
+                // Range: 100dB dynamic range
+                const minDb = -60;
+                const maxDb = 40;
+
+                let normalized = (db - minDb) / (maxDb - minDb);
+                // Clamp between 0 and 1
+                normalized = Math.max(0, Math.min(1, normalized));
+
+                // Add a little boost curve (gamma correction-like) to make mids pop
+                normalized = Math.pow(normalized, 0.8);
+
+                const barHeight = normalized * height;
+
                 const y = height - barHeight;
 
                 // Simple lineTo for now, or quadraticCurveTo for super smooth
@@ -297,7 +317,7 @@ const Visualizer = forwardRef<VisualizerHandle, VisualizerProps>(({
     }, [theme]);
 
     return (
-        <div className="w-full h-full min-h-[200px] flex items-end">
+        <div className="w-full h-full">
             <canvas
                 ref={canvasRef}
                 width={800}

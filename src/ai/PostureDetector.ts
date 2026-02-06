@@ -18,32 +18,57 @@ export interface ShoulderMetrics {
  * - 後續比對距離變化，減少 15% 以上視為聳肩
  */
 export class PostureDetector {
+    private static instance: PostureDetector | null = null;
     private pose: Pose | null = null;
     private baselineDistance: number | null = null;  // 基線距離（放鬆狀態）
     private isInitialized: boolean = false;
+    private isLoading: boolean = false;
+
+    private constructor() { }
+
+    public static getInstance(): PostureDetector {
+        if (!PostureDetector.instance) {
+            PostureDetector.instance = new PostureDetector();
+        }
+        return PostureDetector.instance;
+    }
 
     /**
      * 初始化 MediaPipe Pose
      */
     async init(): Promise<void> {
-        if (this.isInitialized) return;
+        if (this.isInitialized && this.pose) return;
 
-        this.pose = new Pose({
-            locateFile: (file) => {
-                return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
+        if (this.isLoading) {
+            while (this.isLoading) {
+                await new Promise(resolve => setTimeout(resolve, 100));
             }
-        });
+            return;
+        }
 
-        this.pose.setOptions({
-            modelComplexity: 1,           // 模型複雜度 (0, 1, 2)
-            smoothLandmarks: true,         // 平滑關鍵點
-            enableSegmentation: false,     // 不需要分割
-            minDetectionConfidence: 0.5,   // 最小檢測置信度
-            minTrackingConfidence: 0.5     // 最小追蹤置信度
-        });
+        this.isLoading = true;
+        try {
+            this.pose = new Pose({
+                locateFile: (file) => {
+                    return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
+                }
+            });
 
-        this.isInitialized = true;
-        console.log('✅ PostureDetector initialized');
+            this.pose.setOptions({
+                modelComplexity: 1,           // 模型複雜度 (0, 1, 2)
+                smoothLandmarks: true,         // 平滑關鍵點
+                enableSegmentation: false,     // 不需要分割
+                minDetectionConfidence: 0.5,   // 最小檢測置信度
+                minTrackingConfidence: 0.5     // 最小追蹤置信度
+            });
+
+            this.isInitialized = true;
+            console.log('✅ PostureDetector initialized');
+        } catch (error) {
+            console.error("Failed to init PostureDetector", error);
+        } finally {
+            this.isLoading = false;
+        }
     }
 
     /**
